@@ -1,0 +1,68 @@
+# BAM2 (-cli), Azure half: prove the AI agent identity is keyless and read-only.
+# Copy to seir-ai-agent-oidc/.github/workflows/agent-azure-proof.yml on main.
+# Needs environment "seir-ai-agent" (main only + required reviewer) with environment SECRETS:
+#   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
+# Public repo -> public logs: no IDs are printed (secrets are masked, outputs are filtered).
+name: agent-azure-proof
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # request the GitHub OIDC token (no stored Azure secret)
+  contents: read
+
+jobs:
+  azure-proof:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: seir-ai-agent   # token subject = repo:<owner>/seir-ai-agent-oidc:environment:seir-ai-agent
+    env:
+      RG: SEIR-ARC-RG
+      AZURE_CORE_ONLY_SHOW_ERRORS: "true"
+    steps:
+      - name: "1. OIDC login (federated credential, no secret)"
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: "1b. Who am I (no IDs)"
+        run: az account show --query "{name:name, userType:user.type}" -o table
+
+      - name: "2. Allowed read: Reader on SEIR-ARC-RG"
+        run: |
+          echo "Resource groups visible to the agent (least privilege = only SEIR-ARC-RG):"
+          az group list --query "[].name" -o tsv
+          echo "Resources in $RG:"
+          az resource list -g "$RG" --query "[].{name:name, type:type}" -o table
+          echo "Arc machine status:"
+          az resource show -g "$RG" -n seir-crosscloud-01 \
+            --resource-type Microsoft.HybridCompute/machines \
+            --query "{name:name, status:properties.status}" -o table
+
+      - name: "3. Denied write: create a NEW NSG in SEIR-ARC-RG -> expect HTTP 403"
+        env:
+          SUB: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          TOKEN=$(az account get-access-token --resource https://management.azure.com/ --query accessToken -o tsv)
+          echo "::add-mask::$TOKEN"
+          URL="https://management.azure.com/subscriptions/${SUB}/resourceGroups/${RG}/providers/Microsoft.Network/networkSecurityGroups/seir-agent-deny-test?api-version=2023-09-01"
+          CODE=$(curl -s -o body.json -w '%{http_code}' -X PUT "$URL" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            -d '{"location":"uksouth"}')
+          ERR=$(grep -o '"code":"[A-Za-z]*"' body.json | head -1 | cut -d'"' -f4)
+          rm -f body.json   # the raw body contains object IDs: never print it
+          echo "Write attempt: PUT networkSecurityGroups/seir-agent-deny-test"
+          echo "HTTP status: $CODE   error code: ${ERR:-none}"
+          if [ "$CODE" = "403" ] && [ "$ERR" = "AuthorizationFailed" ]; then
+            echo "PASS: write denied (403 AuthorizationFailed), the agent is read-only."
+          else
+            echo "FAIL: expected 403 AuthorizationFailed."
+            exit 1
+          fi
+
+      - name: Logout
+        if: always()
+        run: az logout || true
