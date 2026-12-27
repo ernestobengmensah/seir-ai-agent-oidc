@@ -1,7 +1,7 @@
-# BAM2 (-cli), Azure half: prove the AI agent identity is keyless and read-only.
+# BAM2 (-cli): prove the AI agent identities (Azure job + GCP job) are keyless and read-only.
 # Copy to seir-ai-agent-oidc/.github/workflows/agent-azure-proof.yml on main.
 # Needs environment "seir-ai-agent" (main only + required reviewer) with environment SECRETS:
-#   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
+#   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, GCP_WIF_PROVIDER, GCP_SA_EMAIL
 # Public repo -> public logs: no IDs are printed (secrets are masked, outputs are filtered).
 name: agent-azure-proof
 
@@ -16,7 +16,7 @@ jobs:
   azure-proof:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: seir-ai-agent   # token subject = repo:<owner>/seir-ai-agent-oidc:environment:seir-ai-agent
+    environment: seir-ai-agent   # token subject = repo:<owner>@<owner-id>/seir-ai-agent-oidc@<repo-id>:environment:seir-ai-agent
     env:
       RG: SEIR-ARC-RG
       AZURE_CORE_ONLY_SHOW_ERRORS: "true"
@@ -66,3 +66,76 @@ jobs:
       - name: Logout
         if: always()
         run: az logout || true
+
+  # BAM2 (-cli), GCP half: same repo, same environment, keyless via Workload Identity Federation.
+  # Environment secrets: GCP_WIF_PROVIDER (provider resource name), GCP_SA_EMAIL (service account email).
+  # The provider only accepts tokens with repository_id 1512941478, repository_owner_id 263978645 and
+  # environment seir-ai-agent. The SA can only be impersonated by the principalSet for repository_id 1512941478.
+  gcp-proof:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: seir-ai-agent
+    env:
+      CLOUDSDK_CORE_DISABLE_PROMPTS: "1"
+    steps:
+      - name: "0. Mask project ID and project number (derived from the secrets)"
+        env:
+          SA: ${{ secrets.GCP_SA_EMAIL }}
+          WIF: ${{ secrets.GCP_WIF_PROVIDER }}
+        run: |
+          PROJECT_ID="${SA#*@}"; PROJECT_ID="${PROJECT_ID%%.iam.gserviceaccount.com}"
+          PROJECT_NUMBER="$(echo "$WIF" | cut -d/ -f2)"
+          echo "::add-mask::$PROJECT_ID"
+          echo "::add-mask::$PROJECT_NUMBER"
+          echo "Masked project ID and project number."
+
+      - name: "1. WIF login (GitHub OIDC -> STS -> impersonate SA, no key)"
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SA_EMAIL }}
+
+      - name: "1a. Set up gcloud"
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: "1b. Who am I (no IDs)"
+        env:
+          SA: ${{ secrets.GCP_SA_EMAIL }}
+        run: |
+          TOKEN="$(gcloud auth print-access-token)"
+          echo "::add-mask::$TOKEN"
+          EMAIL="$(curl -s "https://oauth2.googleapis.com/tokeninfo?access_token=${TOKEN}" | grep -o '"email": *"[^"]*"' | cut -d'"' -f4)"
+          CTYPE="$(grep -o '"type": *"[a-z_]*"' "$GOOGLE_APPLICATION_CREDENTIALS" | head -1 | cut -d'"' -f4)"
+          echo "Credential file type: ${CTYPE}   (external_account = Workload Identity Federation, no key)"
+          if [ "$EMAIL" = "$SA" ]; then
+            echo "Access token belongs to the agent service account (email masked): yes"
+          else
+            echo "Access token is NOT for the agent service account"; exit 1
+          fi
+
+      - name: "2. Allowed read: compute.viewer"
+        run: |
+          gcloud compute instances list --format="table(name, zone.basename(), status)"
+
+      - name: "3. Denied write: create a NEW, disabled firewall rule -> expect HTTP 403"
+        run: |
+          PROJECT_ID="$(gcloud config get-value project 2>/dev/null)"
+          TOKEN="$(gcloud auth print-access-token)"
+          echo "::add-mask::$TOKEN"
+          # Harmless even if it were allowed: disabled, DENY, TEST-NET-1 only, default network (not the VM's myvpn-1).
+          BODY='{"name":"seir-agent-deny-test","network":"global/networks/default","direction":"INGRESS","priority":65534,"disabled":true,"denied":[{"IPProtocol":"tcp","ports":["3389"]}],"sourceRanges":["192.0.2.0/24"],"description":"BAM2 deny test, must never be created"}'
+          CODE=$(curl -s -o body.json -w '%{http_code}' -X POST \
+            "https://compute.googleapis.com/compute/v1/projects/${PROJECT_ID}/global/firewalls" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "$BODY")
+          STATUS=$(grep -o '"status": *"[A-Z_]*"' body.json | head -1 | cut -d'"' -f4)
+          REASON=$(grep -o '"reason": *"[A-Za-z_]*"' body.json | head -1 | cut -d'"' -f4)
+          rm -f body.json   # don't print the raw body (it contains the project ID)
+          echo "Write attempt: POST global/firewalls (seir-agent-deny-test)"
+          echo "HTTP status: $CODE   status: ${STATUS:-n/a}   reason: ${REASON:-n/a}"
+          if [ "$CODE" = "403" ] && { [ "$STATUS" = "PERMISSION_DENIED" ] || [ "$REASON" = "forbidden" ]; }; then
+            echo "PASS: write denied (HTTP 403 / PERMISSION_DENIED), the agent is read-only."
+          else
+            echo "FAIL: expected HTTP 403 PERMISSION_DENIED."
+            exit 1
+          fi
