@@ -1,7 +1,11 @@
-# BAM2 (-cli): prove the AI agent identities (Azure job + GCP job) are keyless and read-only.
+# BAM2 (-cli) + BAM3 (-tf): prove all four AI agent identities are keyless and read-only,
+# and that the -cli environment can't use the -tf identities (separation test).
 # Copy to seir-ai-agent-oidc/.github/workflows/agent-azure-proof.yml on main.
-# Needs environment "seir-ai-agent" (main only + required reviewer) with environment SECRETS:
-#   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, GCP_WIF_PROVIDER, GCP_SA_EMAIL
+#
+# Environments (both: main only + required reviewer, no debug logging):
+#   seir-ai-agent     (-cli) secrets: AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, GCP_WIF_PROVIDER, GCP_SA_EMAIL,
+#                                     AZURE_CLIENT_ID_TF, GCP_WIF_PROVIDER_TF   (the last two only for the separation test)
+#   seir-ai-agent-tf  (-tf)  secrets: AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, GCP_WIF_PROVIDER, GCP_SA_EMAIL
 # Public repo -> public logs: no IDs are printed (secrets are masked, outputs are filtered).
 name: agent-azure-proof
 
@@ -9,14 +13,22 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write   # request the GitHub OIDC token (no stored Azure secret)
+  id-token: write   # request the GitHub OIDC token (no stored cloud secret)
   contents: read
 
 jobs:
   azure-proof:
+    name: azure-proof (${{ matrix.variant }})
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: seir-ai-agent   # token subject = repo:<owner>@<owner-id>/seir-ai-agent-oidc@<repo-id>:environment:seir-ai-agent
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: cli, env: seir-ai-agent }
+          - { variant: tf, env: seir-ai-agent-tf }
+    # token subject = repo:<owner>@<owner-id>/seir-ai-agent-oidc@<repo-id>:environment:<env>
+    environment: ${{ matrix.env }}
     env:
       RG: SEIR-ARC-RG
       AZURE_CORE_ONLY_SHOW_ERRORS: "true"
@@ -67,14 +79,19 @@ jobs:
         if: always()
         run: az logout || true
 
-  # BAM2 (-cli), GCP half: same repo, same environment, keyless via Workload Identity Federation.
-  # Environment secrets: GCP_WIF_PROVIDER (provider resource name), GCP_SA_EMAIL (service account email).
-  # The provider only accepts tokens with repository_id 1512941478, repository_owner_id 263978645 and
-  # environment seir-ai-agent. The SA can only be impersonated by the principalSet for repository_id 1512941478.
+  # GCP: keyless via Workload Identity Federation. Each provider only accepts tokens with repository_id 1512941478,
+  # repository_owner_id 263978645 and ITS OWN environment. Each SA can only be impersonated through its own pool.
   gcp-proof:
+    name: gcp-proof (${{ matrix.variant }})
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: seir-ai-agent
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: cli, env: seir-ai-agent }
+          - { variant: tf, env: seir-ai-agent-tf }
+    environment: ${{ matrix.env }}
     env:
       CLOUDSDK_CORE_DISABLE_PROMPTS: "1"
     steps:
@@ -124,7 +141,7 @@ jobs:
           TOKEN="$(gcloud auth print-access-token)"
           echo "::add-mask::$TOKEN"
           # Harmless even if it were allowed: disabled, DENY, TEST-NET-1 only, default network (not the VM's myvpn-1).
-          BODY='{"name":"seir-agent-deny-test","network":"global/networks/default","direction":"INGRESS","priority":65534,"disabled":true,"denied":[{"IPProtocol":"tcp","ports":["3389"]}],"sourceRanges":["192.0.2.0/24"],"description":"BAM2 deny test, must never be created"}'
+          BODY='{"name":"seir-agent-deny-test","network":"global/networks/default","direction":"INGRESS","priority":65534,"disabled":true,"denied":[{"IPProtocol":"tcp","ports":["3389"]}],"sourceRanges":["192.0.2.0/24"],"description":"BAM2/3 deny test, must never be created"}'
           CODE=$(curl -s -o body.json -w '%{http_code}' -X POST \
             "https://compute.googleapis.com/compute/v1/projects/${PROJECT_ID}/global/firewalls" \
             -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "$BODY")
@@ -138,4 +155,92 @@ jobs:
           else
             echo "FAIL: expected HTTP 403 PERMISSION_DENIED."
             exit 1
+          fi
+
+  # Separation test: a job in the -cli environment (token says environment:seir-ai-agent) tries the -tf identities.
+  # Raw token exchanges show exactly WHY it's refused. Positive controls first: the same exchange against the
+  # -cli identities must succeed, so a rejection can't be blamed on a broken request.
+  separation-test:
+    name: separation-test (cli env -> tf identity must be rejected)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: seir-ai-agent
+    env:
+      TENANT: ${{ secrets.AZURE_TENANT_ID }}
+      CLIENT_CLI: ${{ secrets.AZURE_CLIENT_ID }}
+      CLIENT_TF: ${{ secrets.AZURE_CLIENT_ID_TF }}
+      WIF_CLI: ${{ secrets.GCP_WIF_PROVIDER }}
+      WIF_TF: ${{ secrets.GCP_WIF_PROVIDER_TF }}
+    steps:
+      - name: "0. Mask project number"
+        run: |
+          echo "::add-mask::$(echo "$WIF_CLI" | cut -d/ -f2)"
+          echo "::add-mask::$(echo "$WIF_TF" | cut -d/ -f2)"
+          echo "Masked."
+
+      - name: "A. Azure: -cli identity accepted (control), -tf identity REJECTED"
+        run: |
+          gh_token() {  # GitHub OIDC token for audience $1 (URL-encoded)
+            curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=$1" | jq -r '.value'
+          }
+          entra_exchange() {  # client_id = $1; writes the response to resp.json
+            JWT="$(gh_token 'api%3A%2F%2FAzureADTokenExchange')"; echo "::add-mask::$JWT"
+            curl -s -o resp.json -X POST "https://login.microsoftonline.com/${TENANT}/oauth2/v2.0/token" \
+              --data-urlencode "client_id=$1" \
+              --data-urlencode "scope=https://management.azure.com/.default" \
+              --data-urlencode "grant_type=client_credentials" \
+              --data-urlencode "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer" \
+              --data-urlencode "client_assertion=${JWT}"
+            AT="$(jq -r '.access_token // empty' resp.json)"; if [ -n "$AT" ]; then echo "::add-mask::$AT"; fi
+          }
+          entra_exchange "$CLIENT_CLI"
+          if [ -n "$(jq -r '.access_token // empty' resp.json)" ]; then
+            echo "Control: -cli identity from the -cli environment -> token issued (expected)."
+          else
+            echo "FAIL: control exchange failed ($(jq -r '.error' resp.json), AADSTS$(jq -r '.error_codes[0]' resp.json))"; rm -f resp.json; exit 1
+          fi
+          entra_exchange "$CLIENT_TF"
+          ERR="$(jq -r '.error // empty' resp.json)"; CODE="$(jq -r '.error_codes[0] // empty' resp.json)"
+          GOT_TOKEN="$(jq -r 'has("access_token")' resp.json)"
+          rm -f resp.json   # never print the raw response (subject, trace IDs)
+          echo "Separation: -tf identity from the -cli environment -> error: ${ERR:-none}, AADSTS${CODE:-none}"
+          if [ "$GOT_TOKEN" != "true" ] && [ "$CODE" = "700213" ]; then
+            echo "PASS: rejected with AADSTS700213 (no matching federated identity record): -tf trusts only seir-ai-agent-tf."
+          else
+            echo "FAIL: expected rejection AADSTS700213."; exit 1
+          fi
+
+      - name: "B. GCP: -cli provider accepted (control), -tf provider REJECTED"
+        run: |
+          sts_exchange() {  # provider resource name = $1; writes the response to resp.json
+            AUD_ENC="$(jq -rn --arg a "https://iam.googleapis.com/$1" '$a|@uri')"
+            JWT="$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD_ENC}" | jq -r '.value')"; echo "::add-mask::$JWT"
+            jq -n --arg aud "//iam.googleapis.com/$1" --arg t "$JWT" '{
+              grantType: "urn:ietf:params:oauth:grant-type:token-exchange",
+              audience: $aud, scope: "https://www.googleapis.com/auth/cloud-platform",
+              requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+              subjectToken: $t, subjectTokenType: "urn:ietf:params:oauth:token-type:jwt" }' > req.json
+            curl -s -o resp.json -X POST https://sts.googleapis.com/v1/token \
+              -H "Content-Type: application/json" -d @req.json
+            rm -f req.json
+            AT="$(jq -r '.access_token // empty' resp.json)"; if [ -n "$AT" ]; then echo "::add-mask::$AT"; fi
+          }
+          sts_exchange "$WIF_CLI"
+          if [ -n "$(jq -r '.access_token // empty' resp.json)" ]; then
+            echo "Control: -cli provider from the -cli environment -> STS token issued (expected)."
+          else
+            echo "FAIL: control exchange failed ($(jq -r '.error' resp.json))"; rm -f resp.json; exit 1
+          fi
+          sts_exchange "$WIF_TF"
+          ERR="$(jq -r '.error // empty' resp.json)"
+          DESC="$(jq -r '.error_description // ""' resp.json)"; case "${DESC,,}" in *"attribute condition"*) COND=yes ;; *) COND=no ;; esac
+          GOT_TOKEN="$(jq -r 'has("access_token")' resp.json)"
+          rm -f resp.json   # never print the raw response
+          echo "Separation: -tf provider from the -cli environment -> error: ${ERR:-none}, rejected by attribute condition: ${COND}"
+          if [ "$GOT_TOKEN" != "true" ] && [ "$ERR" = "unauthorized_client" ] && [ "$COND" = "yes" ]; then
+            echo "PASS: rejected by the -tf provider's attribute condition (environment must be seir-ai-agent-tf)."
+          else
+            echo "FAIL: expected unauthorized_client from the attribute condition."; exit 1
           fi
